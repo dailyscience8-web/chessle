@@ -231,15 +231,36 @@ function cleanup(){
   const c=conn,p=peer; conn=peer=null; resetState(); $("codeBox").hidden=true;
   try{c&&c.close();}catch(e){} try{p&&p.destroy();}catch(e){}
 }
-function wire(c){
-  conn=c;
-  c.on("data",onData);
-  const lost=()=>{
-    if(conn!==c)return;
-    if(ranked&&!done&&!g.game_over())finish(1,"Your opponent left. You win.");
-    else{gone=true;render();}
+let gameUnsub=null, gameRef=null, lastSeq=0;
+function makeConn(ref){
+  return {
+    send(d){
+      ref.update({
+        seq:firebase.firestore.FieldValue.increment(1),
+        lastMsg:{...d,fromUid:user?user.uid:"guest",tMs:Date.now()}
+      }).catch(()=>{});
+    },
+    close(){if(gameUnsub){gameUnsub();gameUnsub=null;}}
   };
-  c.on("close",lost); c.on("error",lost);
+}
+function listenGame(ref){
+  if(gameUnsub)gameUnsub();
+  gameRef=ref; lastSeq=0; conn=makeConn(ref);
+  gameUnsub=ref.onSnapshot(s=>{
+    if(!s.exists){
+      if(ranked&&!done&&!g.game_over())finish(1,"Your opponent left. You win.");
+      else{gone=true;render();}
+      return;
+    }
+    const data=s.data();
+    if(data.resignedBy&&data.resignedBy!==(user?user.uid:"guest")&&ranked&&!done){
+      finish(1,"Your opponent resigned. You win."); return;
+    }
+    if(data.seq&&data.seq>lastSeq&&data.lastMsg){
+      lastSeq=data.seq;
+      if(data.lastMsg.fromUid!==(user?user.uid:"guest"))onData(data.lastMsg);
+    }
+  });
 }
 function onData(d){
   if(!d||typeof d!=="object")return;
@@ -251,111 +272,108 @@ function onData(d){
     else conn.send({t:"no"});
   }else if(d.t==="ok"&&!ranked){newGame();}
   else if(d.t==="no"&&!ranked){note("Your opponent declined a new game.");}
-  else if(d.t==="id"&&mm&&!mm.target&&!ranked)hostHandshake(d);
-  else if(d.t==="start"&&mm&&mm.target&&d.uid===mm.target.uid&&(d.color==="w"||d.color==="b"))guestStart(d);
 }
 async function fetchOpp(uid){
   const s=await db.collection("users").doc(String(uid)).get();
   return s.exists?{uid,username:s.data().username,rating:s.data().rating,rd:s.data().rd}:null;
 }
-async function hostHandshake(d){
-  const m=mm;
-  try{
-    const opp=await fetchOpp(d.uid); if(!opp||mm!==m||!conn)return;
-    const mine=Math.random()<.5?"w":"b";
-    conn.send({t:"start",color:mine==="w"?"b":"w",uid:user.uid});
-    startRanked(mine,opp);
-  }catch(e){}
-}
-async function guestStart(d){
-  const m=mm;
-  try{const opp=await fetchOpp(d.uid); if(opp&&mm===m)startRanked(d.color,opp);}catch(e){}
-}
-function startRanked(color,opp){
+function startRanked(color,opp,ref){
   stopMM(); mode="online"; resetState(); ranked=true; me=color; flipped=color==="b";
   myPre={rating:profile.rating,rd:profile.rd}; oppPre=opp;
+  listenGame(ref);
   $("role").textContent=`You (${profile.username}, ${Math.round(profile.rating)}) play ${color==="w"?"White":"Black"} vs ${opp.username} (${Math.round(opp.rating)})`;
   newGame(); show("game");
 }
-function startOnline(color){
+function startOnline(color,ref){
   stopMM(); mode="online"; resetState(); me=color; flipped=color==="b";
+  listenGame(ref);
   $("role").textContent=`You play ${color==="w"?"White":"Black"} · Room ${code} · Unranked`;
   newGame(); show("game");
 }
- 
-/* ---- room codes ---- */
-function createGame(){
-  cleanup(); msg("Connecting…");
+
+/* ---- room codes (Firestore) ---- */
+async function createGame(){
+  if(!db){msg("Database not ready.");return;}
+  cleanup(); msg("Creating room…");
   const A="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   code=Array.from({length:5},()=>A[Math.floor(Math.random()*A.length)]).join("");
-  peer=new Peer("chessle-"+code);
-  peer.on("open",()=>{$("code").textContent=code;$("codeBox").hidden=false;msg("Waiting for your opponent…");});
-  peer.on("connection",c=>{if(conn){c.close();return;}wire(c);c.on("open",()=>startOnline("w"));});
-  peer.on("error",e=>{if(e.type==="unavailable-id")createGame();else msg("Connection problem ("+e.type+"). Try again.");});
+  const ref=db.collection("rooms").doc(code);
+  try{
+    await ref.set({status:"waiting",seq:0,ts:Date.now()});
+    $("code").textContent=code; $("codeBox").hidden=false; msg("Waiting for your opponent…");
+    gameUnsub=ref.onSnapshot(s=>{
+      if(s.exists&&s.data().status==="active"){startOnline("w",ref);}
+    });
+  }catch(e){msg("Could not create room. Check connection.");}
 }
-function joinGame(){
+async function joinGame(){
   const c=$("codeIn").value.trim().toUpperCase();
   if(c.length!==5){msg("Enter the 5-character code.");return;}
-  cleanup(); code=c; msg("Connecting…");
-  peer=new Peer();
-  peer.on("open",()=>{const k=peer.connect("chessle-"+code,{reliable:true});wire(k);k.on("open",()=>startOnline("b"));});
-  peer.on("error",e=>msg(e.type==="peer-unavailable"?"No game found with that code.":"Connection problem ("+e.type+"). Try again."));
+  if(!db){msg("Database not ready.");return;}
+  cleanup(); code=c; msg("Joining room…");
+  const ref=db.collection("rooms").doc(code);
+  try{
+    const s=await ref.get();
+    if(!s.exists||s.data().status!=="waiting"){msg("No open game found with that code.");return;}
+    await ref.update({status:"active",joinedAt:Date.now()});
+    startOnline("b",ref);
+  }catch(e){msg("Could not join room. Check connection.");}
 }
- 
-/* ---- matchmaking (no codes) ---- */
-// Everyone waiting sits in Firestore `queue`. A player only claims waiting players with a smaller uid,
-// and the claim is one transaction that deletes both queue entries, so each pair forms exactly once.
+
+/* ---- matchmaking (Firestore) ---- */
 function stopMM(){
   const m=mm; mm=null; $("bCancel").hidden=true; if(!m)return;
   clearInterval(m.hb); clearTimeout(m.to);
   m.unsubOwn&&m.unsubOwn(); m.unsubQ&&m.unsubQ();
   if(db&&user)db.collection("queue").doc(user.uid).delete().catch(()=>{});
 }
-function makePeer(id){return new Peer(id,{config:{iceServers:[{urls:'turn:openrelay.metered.ca:80',username:'openrelayproject',credential:'openrelayproject'},{urls:'turn:openrelay.metered.ca:443',username:'openrelayproject',credential:'openrelayproject'},{urls:'turn:openrelay.metered.ca:443?transport=tcp',username:'openrelayproject',credential:'openrelayproject'}]}});}
-function arm(m){m.to=setTimeout(()=>{if(mm===m&&!ranked)findMatch();},12000);}
-function findMatch(){
+function arm(m){m.to=setTimeout(()=>{if(mm===m&&!ranked)findMatch();},15000);}
+async function findMatch(){
   if(!profile){msg(HAS_BACKEND?"Sign in from the main menu to play ranked.":"Accounts are off. Add a Firebase config to enable ranked play.");return;}
   cleanup(); msg("Searching for an opponent…"); $("bCancel").hidden=false;
   const m=mm={}, myRef=db.collection("queue").doc(user.uid);
-  peer=new Peer();
-  peer.on("connection",c=>{if(conn||ranked){c.close();return;}wire(c);});
-  peer.on("error",e=>{msg("Connection problem ("+e.type+"). Try again.");stopMM();});
-  peer.on("open",async id=>{
-    try{
-      await myRef.set({uid:user.uid,username:profile.username,rating:profile.rating,peerId:id,ts:Date.now()});
-      if(mm!==m)return;
-      m.unsubOwn=myRef.onSnapshot(s=>{
-        if(mm===m&&!s.exists&&!m.claiming&&!m.matched){m.matched=true;msg("Opponent found. Connecting…");arm(m);}
-      });
-      m.unsubQ=db.collection("queue").onSnapshot(qs=>tryClaim(m,qs,myRef));
-      m.hb=setInterval(()=>myRef.update({ts:Date.now()}).catch(()=>{}),15000);
-    }catch(e){msg("Could not join the queue. Check your connection.");stopMM();}
-  });
+  try{
+    await myRef.set({uid:user.uid,username:profile.username,rating:profile.rating,ts:Date.now()});
+    if(mm!==m)return;
+    m.unsubOwn=myRef.onSnapshot(async s=>{
+      const d=s.data();
+      if(mm===m&&d&&d.gameId&&!m.matched){
+        m.matched=true; msg("Opponent found. Starting…");
+        await myRef.delete().catch(()=>{});
+        const opp=await fetchOpp(d.oppUid);
+        if(opp&&mm===m)startRanked(d.color,opp,db.collection("games").doc(d.gameId));
+      }
+    });
+    m.unsubQ=db.collection("queue").onSnapshot(qs=>tryClaim(m,qs,myRef));
+    m.hb=setInterval(()=>myRef.update({ts:Date.now()}).catch(()=>{}),15000);
+  }catch(e){msg("Could not join the queue. Check your connection.");stopMM();}
 }
 function tryClaim(m,qs,myRef){
   if(mm!==m||m.claiming||m.matched)return;
   const now=Date.now(); let best=null;
   qs.forEach(d=>{
     const v=d.data();
-    if(v.uid<user.uid&&now-v.ts<45000&&(!best||Math.abs(v.rating-profile.rating)<Math.abs(best.rating-profile.rating)))best=v;
+    if(!v.gameId&&v.uid<user.uid&&now-v.ts<45000&&(!best||Math.abs(v.rating-profile.rating)<Math.abs(best.rating-profile.rating)))best=v;
   });
   if(!best)return;
   m.claiming=true;
   const tRef=db.collection("queue").doc(best.uid);
+  const gRef=db.collection("games").doc();
+  const mine=Math.random()<.5?"w":"b";
   db.runTransaction(async tx=>{
     const a=await tx.get(myRef), b=await tx.get(tRef);
-    if(!a.exists||!b.exists)throw new Error("gone");
-    tx.delete(myRef); tx.delete(tRef);
-  }).then(()=>{
+    if(!a.exists||!b.exists||a.data().gameId||b.data().gameId)throw new Error("gone");
+    tx.set(gRef,{w:mine==="w"?user.uid:best.uid,b:mine==="b"?user.uid:best.uid,seq:0,ts:Date.now()});
+    tx.delete(myRef);
+    tx.update(tRef,{gameId:gRef.id,oppUid:user.uid,color:mine==="w"?"b":"w"});
+  }).then(async()=>{
     if(mm!==m)return;
-    m.target=best; msg("Opponent found. Connecting…");
-    const c=peer.connect(best.peerId,{reliable:true});
-    wire(c); c.on("open",()=>c.send({t:"id",uid:user.uid})); arm(m);
-  }).catch(()=>{
-    m.claiming=false;
-    myRef.get().then(s=>{if(mm===m&&!s.exists&&!m.matched){m.matched=true;msg("Opponent found. Connecting…");arm(m);}}).catch(()=>{});
-  });
+    m.matched=true; msg("Opponent found. Starting…");
+    const opp=await fetchOpp(best.uid);
+    if(opp&&mm===m)startRanked(mine,opp,gRef);
+  }).catch(()=>{m.claiming=false;});
 }
+
  
 /* ---- accounts ---- */
 function acct(){
