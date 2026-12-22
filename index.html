@@ -69,6 +69,10 @@ button:focus-visible{outline:3px solid var(--pick);outline-offset:2px}
 #moves:empty::before{content:"Moves will appear here.";opacity:.55}
 select{font:bold 1rem Georgia,serif;width:100%;padding:10px;border:3px solid var(--panel);border-radius:3px;background:#fff;color:var(--ink)}
 label{font-weight:bold;font-size:.9rem;align-self:flex-start}
+.clk{width:min(92vw,70vh,560px);display:flex;justify-content:space-between;align-items:center;background:var(--panel);color:var(--text);border-radius:3px;padding:6px 12px;font:bold 1.15rem Georgia,serif;font-variant-numeric:tabular-nums}
+.clk.on{background:var(--pick);color:var(--ink)}
+.clk.low{color:#ff9d8a}
+.clk.on.low{color:var(--check)}
 footer{font-size:.8rem;text-align:center;opacity:.85}
 </style>
 </head>
@@ -83,6 +87,7 @@ footer{font-size:.8rem;text-align:center;opacity:.85}
     <div id="aIn" class="screen" hidden><p><b id="aName"></b></p><button class="sub" id="bOut">Sign out</button></div>
     <div id="aMsg" role="status"></div>
     <hr>
+    <label for="tcMenu">Time control (this device)</label><select id="tcMenu"></select>
     <button class="big" id="bLocal">Play on this device</button>
     <p>Two players take turns on one screen.</p>
     <button class="big" id="bBot">Play Stockfish</button>
@@ -110,6 +115,8 @@ footer{font-size:.8rem;text-align:center;opacity:.85}
     <select id="lvl"><option value="0,150">Beginner</option><option value="5,300">Casual</option><option value="10,600" selected>Club player</option><option value="15,1000">Strong</option><option value="20,1500">Maximum</option></select>
     <label for="side">You play</label>
     <select id="side"><option value="w">White</option><option value="b">Black</option><option value="r">Random</option></select>
+    <label for="tcBot">Time control</label>
+    <select id="tcBot"></select>
     <button class="big" id="bStart">Start game</button>
     <div id="bMsg" role="status" aria-live="polite" style="min-height:1.4em;font-weight:bold;text-align:center;font-size:.9rem"></div>
     <button class="sub" id="bBotBack">Back</button>
@@ -119,8 +126,10 @@ footer{font-size:.8rem;text-align:center;opacity:.85}
 <main id="online" class="screen" hidden>
   <div class="card screen">
     <h2>Play online</h2>
+    <label for="tcOnline">Time control</label>
+    <select id="tcOnline"></select>
     <button class="big" id="bFind">Find an opponent</button>
-    <p>Ranked. You are paired automatically with a player near your rating.</p>
+    <p>Ranked. You are paired with a player near your rating who picked the same time control. Room-code games use the control above too.</p>
     <button class="sub" id="bCancel" hidden>Cancel search</button>
     <hr>
     <button class="big" id="bCreate">Create a game</button>
@@ -140,7 +149,9 @@ footer{font-size:.8rem;text-align:center;opacity:.85}
 <div id="game" class="screen" hidden>
   <div id="status" role="status" aria-live="polite"></div>
   <div id="role"></div>
+  <div id="clkTop" class="clk" hidden></div>
   <div id="board"></div>
+  <div id="clkBot" class="clk" hidden></div>
   <div id="moves" aria-label="Move list"></div>
   <div id="note" aria-live="polite"></div>
   <div id="bar"><button id="reset">New game</button><button id="resign" hidden>Resign</button><button id="flip">Flip board</button><button id="pgn">Copy PGN</button><button id="toMenu">Menu</button></div>
@@ -192,7 +203,7 @@ function render(){
     });
     mv.appendChild(pr);
   }
-  mv.scrollTop=mv.scrollHeight;
+  mv.scrollTop=mv.scrollHeight; updateClocks();
   $("resign").hidden=!(ranked&&!done); $("reset").hidden=ranked;
   const moves=sel?g.moves({square:sel,verbose:true}):[], targets={};
   moves.forEach(m=>targets[m.to]=m);
@@ -235,7 +246,8 @@ function click(name){
   if(sel&&sel!==name){
     const from=sel, mv=g.move({from,to:name,promotion:"q"});   // auto-queen
     if(mv){
-      if(mode==="online")conn.send({t:"move",from,to:name});
+      clockMove(mv.color);
+      if(mode==="online")conn.send({t:"move",from,to:name,ms:Math.round(clk[mv.color])});
       sel=null;render();checkEnd();if(mode==="bot")botGo();return;
     }
   }
@@ -245,7 +257,7 @@ function click(name){
 }
 function newGame(){
   if(mode==="bot")botCancel();
-  g.reset();sel=null;result="";render();
+  g.reset();sel=null;result="";clockReset();render();
   if(mode==="bot"){sf.postMessage("ucinewgame");botGo();}
 }
 
@@ -273,7 +285,8 @@ function initEngine(){
 }
 function botGo(){
   if(mode!=="bot"||!sf||g.game_over()||g.turn()===me)return;
-  thinking=true; sf.postMessage("position fen "+g.fen()); sf.postMessage("go movetime "+botMs);
+  const ms=tc.base>0?Math.max(50,Math.min(botMs,remaining(me==="w"?"b":"w")/25)):botMs;
+  thinking=true; sf.postMessage("position fen "+g.fen()); sf.postMessage("go movetime "+Math.round(ms));
 }
 function botCancel(){
   if(thinking&&sf){thinking=false;skip++;sf.postMessage("stop");}
@@ -283,9 +296,64 @@ function onBest(l){
   if(!thinking)return; thinking=false;
   const m=l.split(" ")[1];
   if(mode!=="bot"||g.turn()===me||g.game_over()||!m||m==="(none)")return;
-  if(g.move({from:m.slice(0,2),to:m.slice(2,4),promotion:m[4]||"q"})){sel=null;render();}
+  const mv=g.move({from:m.slice(0,2),to:m.slice(2,4),promotion:m[4]||"q"});
+  if(mv){clockMove(mv.color);sel=null;render();}
 }
  
+/* ---- time controls ---- */
+const TCS=[["Bullet",[["30 sec","30,0"],["1 min","60,0"]]],["Blitz",[["3 min","180,0"],["5 min","300,0"]]],["Rapid",[["10 min","600,0"],["15 min + 10 sec","900,10"]]],["Classical",[["30 min","1800,0"],["90 min","5400,0"]]]];
+const TCNAME={"0,0":"No clock"};
+function fillTc(el,none,def){
+  el.innerHTML=""; if(none)el.add(new Option("No clock","0,0"));
+  TCS.forEach(([grp,list])=>{
+    const og=document.createElement("optgroup"); og.label=grp;
+    list.forEach(([t,v])=>{og.appendChild(new Option(t,v));TCNAME[v]=grp+" "+t;});
+    el.appendChild(og);
+  });
+  el.value=def;
+}
+fillTc($("tcMenu"),true,"0,0"); fillTc($("tcBot"),true,"0,0"); fillTc($("tcOnline"),false,"600,0");
+let tc={base:0,inc:0}, tcVal="0,0", clk={w:0,b:0}, last=0;
+function setTc(v){tcVal=v;const [b,i]=v.split(",").map(Number);tc={base:b||0,inc:i||0};}
+function tcTxt(){return tc.base?" · "+(TCNAME[tcVal]||"Custom clock"):"";}
+function clockReset(){clk.w=clk.b=tc.base*1000;last=Date.now();}
+function running(){return tc.base>0&&!$("game").hidden&&!g.game_over()&&!result&&!done&&!gone;}
+function remaining(side){return clk[side]-(running()&&g.turn()===side?Date.now()-last:0);}
+// side just moved: spend its elapsed time and add the increment; for a remote move use the clock value the opponent sent
+function clockMove(side,remote){
+  if(tc.base<=0)return;
+  const now=Date.now();
+  clk[side]=Number.isFinite(remote)?remote:Math.max(0,clk[side]-(now-last))+tc.inc*1000;
+  last=now;
+}
+function fmt(ms){ms=Math.max(0,ms);const s=ms/1000;return s<10?s.toFixed(1):Math.floor(s/60)+":"+String(Math.floor(s%60)).padStart(2,"0");}
+function updateClocks(){
+  const on=tc.base>0; $("clkTop").hidden=$("clkBot").hidden=!on; if(!on)return;
+  const top=flipped?"w":"b", bot=top==="w"?"b":"w";
+  [["clkTop",top],["clkBot",bot]].forEach(([id,s])=>{
+    const el=$(id), r=remaining(s);
+    el.className="clk"+(running()&&g.turn()===s?" on":"")+(r<10000?" low":"");
+    const a=document.createElement("span"), b=document.createElement("span");
+    a.textContent=(s==="w"?"White":"Black")+(me===s?" (you)":""); b.textContent=fmt(r);
+    el.replaceChildren(a,b);
+  });
+}
+function flagged(side){
+  if(result||done||g.game_over())return;
+  const W=side==="w"?"White":"Black", O=side==="w"?"Black":"White";
+  if(mode==="online"&&side===me)conn.send({t:"flag"});
+  if(ranked){finish(side===me?0:1,side===me?"You ran out of time.":"Your opponent ran out of time. You win.");return;}
+  result=mode==="local"?`${W} ran out of time. ${O} wins.`:side===me?"You ran out of time.":(mode==="bot"?"Stockfish ran out of time. You win.":"Your opponent ran out of time. You win.");
+  botCancel(); render();
+}
+setInterval(()=>{
+  if($("game").hidden)return;
+  updateClocks(); if(!running())return;
+  const s=g.turn(), r=remaining(s);
+  if(mode==="online"){if(s===me?r<=0:r<=-1500)flagged(s);}   // 1.5 s grace before claiming the opponent's flag
+  else if(r<=0)flagged(s);
+},100);
+
 /* ---- ranked results ---- */
 function checkEnd(){
   if(ranked&&!done&&g.game_over())finish(g.in_checkmate()?(g.turn()===me?0:1):0.5,"");
@@ -340,8 +408,10 @@ function listenGame(ref){
 function onData(d){
   if(!d||typeof d!=="object")return;
   if(d.t==="move"&&g.turn()!==me&&!g.game_over()&&!result){
-    if(g.move({from:d.from,to:d.to,promotion:"q"})){sel=null;render();checkEnd();}
-  }else if(d.t==="resign"&&ranked){finish(1,"Your opponent resigned. You win.");}
+    const mv=g.move({from:d.from,to:d.to,promotion:"q"});
+    if(mv){clockMove(mv.color,d.ms);sel=null;render();checkEnd();}
+  }else if(d.t==="flag"&&!result&&!done&&!g.game_over()&&tc.base>0){flagged(me==="w"?"b":"w");}
+  else if(d.t==="resign"&&ranked){finish(1,"Your opponent resigned. You win.");}
   else if(d.t==="reset"&&!ranked){
     if(confirm("Your opponent wants a new game. Accept?")){conn.send({t:"ok"});newGame();}
     else conn.send({t:"no"});
@@ -356,13 +426,13 @@ function startRanked(color,opp,ref){
   stopMM(); mode="online"; resetState(); ranked=true; me=color; flipped=color==="b";
   myPre={rating:profile.rating,rd:profile.rd}; oppPre=opp;
   listenGame(ref);
-  $("role").textContent=`You (${profile.username}, ${Math.round(profile.rating)}) play ${color==="w"?"White":"Black"} vs ${opp.username} (${Math.round(opp.rating)})`;
+  $("role").textContent=`You (${profile.username}, ${Math.round(profile.rating)}) play ${color==="w"?"White":"Black"} vs ${opp.username} (${Math.round(opp.rating)})${tcTxt()}`;
   newGame(); show("game");
 }
 function startOnline(color,ref){
   stopMM(); mode="online"; resetState(); me=color; flipped=color==="b";
   listenGame(ref);
-  $("role").textContent=`You play ${color==="w"?"White":"Black"} · Room ${code} · Unranked`;
+  $("role").textContent=`You play ${color==="w"?"White":"Black"} · Room ${code} · Unranked${tcTxt()}`;
   newGame(); show("game");
 }
 
@@ -370,11 +440,12 @@ function startOnline(color,ref){
 async function createGame(){
   if(!db){msg("Database not ready.");return;}
   cleanup(); msg("Creating room…");
+  const tv=$("tcOnline").value; setTc(tv);
   const A="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   code=Array.from({length:5},()=>A[Math.floor(Math.random()*A.length)]).join("");
   const ref=db.collection("rooms").doc(code);
   try{
-    await ref.set({status:"waiting",seq:0,ts:Date.now()});
+    await ref.set({status:"waiting",seq:0,tc:tv,ts:Date.now()});
     $("code").textContent=code; $("codeBox").hidden=false; msg("Waiting for your opponent…");
     gameUnsub=ref.onSnapshot(s=>{
       if(s.exists&&s.data().status==="active"){startOnline("w",ref);}
@@ -390,6 +461,7 @@ async function joinGame(){
   try{
     const s=await ref.get();
     if(!s.exists||s.data().status!=="waiting"){msg("No open game found with that code.");return;}
+    setTc(s.data().tc||"0,0");
     await ref.update({status:"active",joinedAt:Date.now()});
     startOnline("b",ref);
   }catch(e){msg("Could not join room. Check connection.");}
@@ -407,8 +479,9 @@ async function findMatch(){
   if(!profile){msg(HAS_BACKEND?"Sign in from the main menu to play ranked.":"Accounts are off. Add a Firebase config to enable ranked play.");return;}
   cleanup(); msg("Searching for an opponent…"); $("bCancel").hidden=false;
   const m=mm={}, myRef=db.collection("queue").doc(user.uid);
+  m.tc=$("tcOnline").value; setTc(m.tc);
   try{
-    await myRef.set({uid:user.uid,username:profile.username,rating:profile.rating,ts:Date.now()});
+    await myRef.set({uid:user.uid,username:profile.username,rating:profile.rating,tc:m.tc,ts:Date.now()});
     if(mm!==m)return;
     m.unsubOwn=myRef.onSnapshot(async s=>{
       const d=s.data();
@@ -428,7 +501,7 @@ function tryClaim(m,qs,myRef){
   const now=Date.now(); let best=null;
   qs.forEach(d=>{
     const v=d.data();
-    if(!v.gameId&&v.uid<user.uid&&now-v.ts<45000&&(!best||Math.abs(v.rating-profile.rating)<Math.abs(best.rating-profile.rating)))best=v;
+    if(!v.gameId&&v.tc===m.tc&&v.uid<user.uid&&now-v.ts<45000&&(!best||Math.abs(v.rating-profile.rating)<Math.abs(best.rating-profile.rating)))best=v;
   });
   if(!best)return;
   m.claiming=true;
@@ -487,7 +560,7 @@ $("nameIn").onkeydown=e=>{if(e.key==="Enter")createProfile();};
 $("bNameOut").onclick=()=>{auth.signOut();show("menu");};
  
 /* ---- wiring ---- */
-$("bLocal").onclick=()=>{cleanup();mode="local";me=null;flipped=false;$("role").textContent="Two players, one screen";newGame();show("game");};
+$("bLocal").onclick=()=>{cleanup();mode="local";me=null;flipped=false;setTc($("tcMenu").value);$("role").textContent="Two players, one screen"+tcTxt();newGame();show("game");};
 $("bOnline").onclick=()=>{msg("");show("online");};
 $("bBack").onclick=()=>{cleanup();msg("");show("menu");};
 $("bCancel").onclick=()=>{cleanup();msg("");};
@@ -519,9 +592,9 @@ $("bStart").onclick=async()=>{
   catch(e){$("bMsg").textContent="Could not load Stockfish. Check your connection.";$("bStart").disabled=false;return;}
   $("bStart").disabled=false; $("bMsg").textContent="";
   const [sk,ms]=$("lvl").value.split(",").map(Number), c=$("side").value;
-  botMs=ms; mode="bot"; resetState(); me=c==="r"?(Math.random()<.5?"w":"b"):c; flipped=me==="b";
+  botMs=ms; setTc($("tcBot").value); mode="bot"; resetState(); me=c==="r"?(Math.random()<.5?"w":"b"):c; flipped=me==="b";
   sf.postMessage("setoption name Skill Level value "+sk);
-  $("role").textContent=`You play ${me==="w"?"White":"Black"} vs Stockfish (${$("lvl").selectedOptions[0].text})`;
+  $("role").textContent=`You play ${me==="w"?"White":"Black"} vs Stockfish (${$("lvl").selectedOptions[0].text})${tcTxt()}`;
   newGame(); show("game");
 };
 $("pgn").onclick=()=>{
