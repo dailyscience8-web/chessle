@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chessle</title>
 <!-- Chess pieces by Colin M.L. Burnett (BSD / CC BY-SA 3.0) -->
-<!-- Rules: chess.js 0.10.3. Online play: PeerJS 1.5.4 (WebRTC). Accounts, ratings, queue: Firebase 10.12.2 (Auth + Firestore). -->
+<!-- Rules: chess.js 0.10.3. Engine: Stockfish.js 10.0.2 (cdnjs, Web Worker). Online play: PeerJS 1.5.4 (WebRTC). Accounts, ratings, queue: Firebase 10.12.2 (Auth + Firestore). -->
 <!--
 SETUP for accounts / ranked matchmaking (room-code and local play work without it):
  1. Create a Firebase project; enable Authentication > Google; create a Firestore database.
@@ -62,6 +62,13 @@ button{font:bold 1rem Georgia,serif;padding:8px 20px;border:3px solid var(--pane
 button:hover{background:var(--dot);border-color:var(--dot);color:#fff}
 button.sub:hover{color:#fff}
 button:focus-visible{outline:3px solid var(--pick);outline-offset:2px}
+.p{display:inline-flex;gap:5px;margin-right:10px}
+.p .n{opacity:.6}
+.p .last{background:var(--pick);border-radius:2px;padding:0 3px;margin:0 -3px}
+#moves{width:min(92vw,70vh,560px);height:5.4rem;overflow-y:auto;background:var(--light);border:3px solid var(--panel);border-radius:3px;padding:6px 10px;font-size:.95rem;line-height:1.55}
+#moves:empty::before{content:"Moves will appear here.";opacity:.55}
+select{font:bold 1rem Georgia,serif;width:100%;padding:10px;border:3px solid var(--panel);border-radius:3px;background:#fff;color:var(--ink)}
+label{font-weight:bold;font-size:.9rem;align-self:flex-start}
 footer{font-size:.8rem;text-align:center;opacity:.85}
 </style>
 </head>
@@ -78,6 +85,8 @@ footer{font-size:.8rem;text-align:center;opacity:.85}
     <hr>
     <button class="big" id="bLocal">Play on this device</button>
     <p>Two players take turns on one screen.</p>
+    <button class="big" id="bBot">Play Stockfish</button>
+    <p>Challenge the chess engine on this device.</p>
     <button class="big" id="bOnline">Play online</button>
     <p>Ranked matchmaking, or a friend with a room code.</p>
   </div>
@@ -94,6 +103,19 @@ footer{font-size:.8rem;text-align:center;opacity:.85}
   </div>
 </main>
  
+<main id="bot" class="screen" hidden>
+  <div class="card screen">
+    <h2>Play Stockfish</h2>
+    <label for="lvl">Difficulty</label>
+    <select id="lvl"><option value="0,150">Beginner</option><option value="5,300">Casual</option><option value="10,600" selected>Club player</option><option value="15,1000">Strong</option><option value="20,1500">Maximum</option></select>
+    <label for="side">You play</label>
+    <select id="side"><option value="w">White</option><option value="b">Black</option><option value="r">Random</option></select>
+    <button class="big" id="bStart">Start game</button>
+    <div id="bMsg" role="status" aria-live="polite" style="min-height:1.4em;font-weight:bold;text-align:center;font-size:.9rem"></div>
+    <button class="sub" id="bBotBack">Back</button>
+  </div>
+</main>
+
 <main id="online" class="screen" hidden>
   <div class="card screen">
     <h2>Play online</h2>
@@ -119,8 +141,9 @@ footer{font-size:.8rem;text-align:center;opacity:.85}
   <div id="status" role="status" aria-live="polite"></div>
   <div id="role"></div>
   <div id="board"></div>
+  <div id="moves" aria-label="Move list"></div>
   <div id="note" aria-live="polite"></div>
-  <div id="bar"><button id="reset">New game</button><button id="resign" hidden>Resign</button><button id="flip">Flip board</button><button id="toMenu">Menu</button></div>
+  <div id="bar"><button id="reset">New game</button><button id="resign" hidden>Resign</button><button id="flip">Flip board</button><button id="pgn">Copy PGN</button><button id="toMenu">Menu</button></div>
 </div>
  
 <footer>Chess pieces by Colin M.L. Burnett (BSD / CC BY-SA 3.0)</footer>
@@ -153,12 +176,23 @@ let sel=null, flipped=false, mode="local", me=null, peer=null, conn=null, code="
 let auth=null, db=null, user=null, profile=null, mm=null;
 let ranked=false, done=false, result="", myPre=null, oppPre=null;
  
-function show(id){["menu","name","online","game"].forEach(s=>$(s).hidden=s!==id);}
+function show(id){["menu","name","bot","online","game"].forEach(s=>$(s).hidden=s!==id);}
 const msg=t=>$("msg").textContent=t, note=t=>$("note").textContent=t;
  
 /* ---- board ---- */
 function render(){
   boardEl.innerHTML=""; $("note").textContent="";
+  const mv=$("moves"), hist=g.history(); mv.innerHTML="";
+  for(let i=0;i<hist.length;i+=2){
+    const pr=document.createElement("span"); pr.className="p";
+    const n=document.createElement("span"); n.className="n"; n.textContent=(i/2+1)+"."; pr.appendChild(n);
+    [hist[i],hist[i+1]].forEach((san,k)=>{
+      if(!san)return; const b=document.createElement("span"); b.textContent=san;
+      if(i+k===hist.length-1)b.className="last"; pr.appendChild(b);
+    });
+    mv.appendChild(pr);
+  }
+  mv.scrollTop=mv.scrollHeight;
   $("resign").hidden=!(ranked&&!done); $("reset").hidden=ranked;
   const moves=sel?g.moves({square:sel,verbose:true}):[], targets={};
   moves.forEach(m=>targets[m.to]=m);
@@ -184,7 +218,7 @@ function render(){
     boardEl.appendChild(d);
   }
   const side=g.turn()==="w"?"White":"Black", other=g.turn()==="w"?"Black":"White";
-  const mine=mode==="online"&&g.turn()===me;
+  const mine=(mode==="online"||mode==="bot")&&g.turn()===me;
   statusEl.textContent=result||
     (g.in_checkmate()?`Checkmate. ${other} wins.`:
     g.in_stalemate()?"Draw by stalemate.":
@@ -192,24 +226,65 @@ function render(){
     g.insufficient_material()?"Draw by insufficient material.":
     g.in_draw()?"Draw (fifty-move rule).":
     gone?"Your opponent left the game.":
-    `${mine?"Your move":side+" to move"}${g.in_check()?" — check!":""}`);
+    `${mine?"Your move":mode==="bot"?"Stockfish is thinking…":side+" to move"}${g.in_check()?" — check!":""}`);
 }
  
 function click(name){
   if(g.game_over()||gone||result)return;
-  if(mode==="online"&&g.turn()!==me)return;
+  if((mode==="online"||mode==="bot")&&g.turn()!==me)return;
   if(sel&&sel!==name){
     const from=sel, mv=g.move({from,to:name,promotion:"q"});   // auto-queen
     if(mv){
       if(mode==="online")conn.send({t:"move",from,to:name});
-      sel=null;render();checkEnd();return;
+      sel=null;render();checkEnd();if(mode==="bot")botGo();return;
     }
   }
   const p=g.get(name);
   sel=(p&&p.color===g.turn()&&name!==sel)?name:null;
   render();
 }
-function newGame(){g.reset();sel=null;result="";render();}
+function newGame(){
+  if(mode==="bot")botCancel();
+  g.reset();sel=null;result="";render();
+  if(mode==="bot"){sf.postMessage("ucinewgame");botGo();}
+}
+
+/* ---- Stockfish (Web Worker; cross-origin script loaded through a Blob worker) ---- */
+const SF_URL="https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js";
+let sf=null, sfReady=null, thinking=false, skip=0, botMs=600;
+function initEngine(){
+  if(sfReady)return sfReady;
+  sfReady=new Promise((res,rej)=>{
+    try{
+      sf=new Worker(URL.createObjectURL(new Blob([`importScripts("${SF_URL}");`],{type:"application/javascript"})));
+    }catch(e){rej(e);return;}
+    const t=setTimeout(()=>rej(new Error("timeout")),30000);
+    sf.onerror=e=>rej(e);
+    sf.onmessage=e=>{
+      const l=String(e.data);
+      if(l==="uciok")sf.postMessage("isready");
+      else if(l==="readyok"){clearTimeout(t);res();}
+      else if(l.startsWith("bestmove"))onBest(l);
+    };
+    sf.postMessage("uci");
+  });
+  sfReady.catch(()=>{try{sf&&sf.terminate();}catch(e){} sf=sfReady=null;});
+  return sfReady;
+}
+function botGo(){
+  if(mode!=="bot"||!sf||g.game_over()||g.turn()===me)return;
+  thinking=true; sf.postMessage("position fen "+g.fen()); sf.postMessage("go movetime "+botMs);
+}
+function botCancel(){
+  if(thinking&&sf){thinking=false;skip++;sf.postMessage("stop");}
+}
+function onBest(l){
+  if(skip>0){skip--;return;}
+  if(!thinking)return; thinking=false;
+  const m=l.split(" ")[1];
+  if(mode!=="bot"||g.turn()===me||g.game_over()||!m||m==="(none)")return;
+  if(g.move({from:m.slice(0,2),to:m.slice(2,4),promotion:m[4]||"q"})){sel=null;render();}
+}
  
 /* ---- ranked results ---- */
 function checkEnd(){
@@ -227,7 +302,7 @@ function finish(score,text){
 /* ---- connections ---- */
 function resetState(){ranked=false;done=false;result="";gone=false;myPre=oppPre=null;}
 function cleanup(){
-  stopMM();
+  stopMM(); botCancel();
   const c=conn,p=peer; conn=peer=null; resetState(); $("codeBox").hidden=true;
   try{c&&c.close();}catch(e){} try{p&&p.destroy();}catch(e){}
 }
@@ -422,7 +497,7 @@ $("bJoin").onclick=joinGame;
 $("codeIn").onkeydown=e=>{if(e.key==="Enter")joinGame();};
 $("bCopy").onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(code).then(()=>{$("bCopy").textContent="Copied";setTimeout(()=>$("bCopy").textContent="Copy code",1500);}).catch(()=>{});};
 $("reset").onclick=()=>{
-  if(mode==="local")newGame();
+  if(mode==="local"||mode==="bot")newGame();
   else if(!gone){conn.send({t:"reset"});note("Asked your opponent for a new game…");}
 };
 $("resign").onclick=()=>{
@@ -435,6 +510,22 @@ $("toMenu").onclick=()=>{
     conn&&conn.send({t:"resign"}); finish(0,"You resigned.");
   }
   cleanup(); msg(""); show("menu");
+};
+$("bBot").onclick=()=>{$("bMsg").textContent="";show("bot");};
+$("bBotBack").onclick=()=>show("menu");
+$("bStart").onclick=async()=>{
+  cleanup(); $("bStart").disabled=true; $("bMsg").textContent="Loading Stockfish…";
+  try{await initEngine();}
+  catch(e){$("bMsg").textContent="Could not load Stockfish. Check your connection.";$("bStart").disabled=false;return;}
+  $("bStart").disabled=false; $("bMsg").textContent="";
+  const [sk,ms]=$("lvl").value.split(",").map(Number), c=$("side").value;
+  botMs=ms; mode="bot"; resetState(); me=c==="r"?(Math.random()<.5?"w":"b"):c; flipped=me==="b";
+  sf.postMessage("setoption name Skill Level value "+sk);
+  $("role").textContent=`You play ${me==="w"?"White":"Black"} vs Stockfish (${$("lvl").selectedOptions[0].text})`;
+  newGame(); show("game");
+};
+$("pgn").onclick=()=>{
+  navigator.clipboard&&navigator.clipboard.writeText(g.pgn()).then(()=>{$("pgn").textContent="Copied";setTimeout(()=>$("pgn").textContent="Copy PGN",1500);}).catch(()=>{});
 };
 acct(); render();
 </script>
